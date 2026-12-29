@@ -1,0 +1,521 @@
+#include "iop_rpc.h"
+
+#include "../core/iop_cpu.h"
+#include "../core/iop_kernel.h"
+#include "../core/iop_memory.h"
+#include "ps2x/iop/iop_host.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <vector>
+#include <cstdio>
+#include <cstdlib>
+// PS2X_TRACE_RPC=1 prints thread, SIF and RPC activity.
+static bool rpcTraceEnabled()
+{
+    static const bool enabled = std::getenv("PS2X_TRACE_RPC") != nullptr;
+    return enabled;
+}
+#define RPC_TRACE(...)                             \
+    do                                             \
+    {                                              \
+        if (rpcTraceEnabled())                     \
+            std::fprintf(stderr, __VA_ARGS__);     \
+    } while (0)
+
+
+namespace ps2x::iop::detail
+{
+    IopRpcBridge::IopRpcBridge(IopHost &host, IopMemory &memory, IopKernel &kernel) noexcept
+        : m_host(host), m_memory(memory), m_kernel(kernel)
+    {
+    }
+
+    void IopRpcBridge::reset()
+    {
+        m_servers.clear();
+        m_nextDmaId = 1u;
+        m_sifInitialized = false;
+    }
+
+    bool IopRpcBridge::dispatchSifManImport(uint16_t ordinal, IopCpuState &cpu)
+    {
+        static unsigned s_dbgCalls = 0u;
+        if (s_dbgCalls < 400u)
+        {
+            ++s_dbgCalls;
+            RPC_TRACE( "[rpc] IOP sifman ord=%u a0=%08x a1=%08x a2=%08x a3=%08x ra=%08x\n",
+                         static_cast<unsigned>(ordinal), cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[31]);
+        }
+        const auto setV0 = [&](uint32_t value)
+        {
+            cpu.gpr[2] = value;
+        };
+        switch (ordinal)
+        {
+        case 4: // sceSifDma2Init
+        case 5: // sceSifInit
+            m_sifInitialized = true;
+            setV0(0u);
+            return true;
+        case 7: // sceSifSetDma
+        {
+            constexpr uint32_t kDescriptorSize = 16u;
+            constexpr uint32_t kMaxDescriptors = 32u;
+            const uint32_t descriptorAddress = cpu.gpr[4];
+            const uint32_t descriptorCount = cpu.gpr[5];
+            if (descriptorAddress == 0u || descriptorCount == 0u || descriptorCount > kMaxDescriptors)
+            {
+                setV0(0u);
+                return true;
+            }
+
+            struct PendingTransfer
+            {
+                uint32_t source = 0u;
+                uint32_t destination = 0u;
+                uint32_t size = 0u;
+            };
+
+            std::array<uint32_t, kMaxDescriptors * 4u> descriptorWords{};
+            const size_t descriptorBytes = static_cast<size_t>(descriptorCount) * kDescriptorSize;
+            if (!m_memory.readRam(descriptorAddress, descriptorWords.data(), descriptorBytes))
+            {
+                setV0(0u);
+                return true;
+            }
+
+            std::array<PendingTransfer, kMaxDescriptors> pending{};
+            uint32_t pendingCount = 0u;
+            uint32_t largestTransfer = 0u;
+            for (uint32_t i = 0u; i < descriptorCount; ++i)
+            {
+                const uint32_t source = descriptorWords[i * 4u + 0u];
+                const uint32_t destination = descriptorWords[i * 4u + 1u];
+                const int32_t signedSize = static_cast<int32_t>(descriptorWords[i * 4u + 2u]);
+                if (signedSize <= 0)
+                    continue;
+
+                const uint32_t size = static_cast<uint32_t>(signedSize);
+                if (!m_memory.ownsRamRange(source, size))
+                {
+                    setV0(0u);
+                    return true;
+                }
+                pending[pendingCount++] = {source, destination, size};
+                largestTransfer = std::max(largestTransfer, size);
+            }
+
+            // IOP-side sceSifSetDma sends IOP RAM to the EE. Validate all EE
+            // destinations before committing any write so a bad chain cannot
+            // partially update guest memory, but maybe we could skip this check if we trust the EE-side SIF driver to validate the chain ?!
+            // TODO check later
+            std::vector<uint8_t> scratch(largestTransfer);
+            for (uint32_t i = 0u; i < pendingCount; ++i)
+            {
+                const PendingTransfer &transfer = pending[i];
+                if (!m_host.readGuest(transfer.destination, scratch.data(), transfer.size))
+                {
+                    setV0(0u);
+                    return true;
+                }
+            }
+
+            for (uint32_t i = 0u; i < pendingCount; ++i)
+            {
+                const PendingTransfer &transfer = pending[i];
+                if (!m_memory.readRam(transfer.source, scratch.data(), transfer.size) || !m_host.writeGuest(transfer.destination, scratch.data(), transfer.size))
+                {
+                    setV0(0u);
+                    return true;
+                }
+            }
+
+            const uint32_t dmaId = m_nextDmaId++;
+            if (m_nextDmaId == 0u || m_nextDmaId > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
+            {
+                m_nextDmaId = 1u;
+            }
+            setV0(dmaId);
+            return true;
+        }
+        case 8: // sceSifDmaStat
+            setV0(0xFFFFFFFFu);
+            return true;
+        case 29: // sceSifCheckInit
+            setV0(m_sifInitialized ? 1u : 0u);
+            return true;
+        default:
+            setV0(0u);
+            return true;
+        }
+    }
+
+    bool IopRpcBridge::dispatchSifCmdImport(uint16_t ordinal, IopCpuState &cpu)
+    {
+        static unsigned s_dbgCmdCalls = 0u;
+        if (s_dbgCmdCalls < 200u)
+        {
+            ++s_dbgCmdCalls;
+            RPC_TRACE( "[rpc] IOP sifcmd ord=%u a0=%08x a1=%08x a2=%08x a3=%08x ra=%08x\n",
+                         static_cast<unsigned>(ordinal), cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[31]);
+        }
+        const auto setV0 = [&](uint32_t value)
+        {
+            cpu.gpr[2] = value;
+        };
+        switch (ordinal)
+        {
+        case 4: // InitCmd
+        case 5:
+        case 6:
+        case 7:
+        case 8:
+        case 9:
+        case 10:
+        case 11:
+        case 14: // InitRpc
+            setV0(0);
+            return true;
+        case 15: // sceSifBindRpc(client, sid, mode)
+        {
+            const uint32_t client = cpu.gpr[4];
+            const uint32_t sid = cpu.gpr[5];
+            const uint32_t mode = cpu.gpr[6];
+            uint32_t serverHandle = 0u;
+            const bool served = client != 0u && m_host.eeRpcServerHandle(sid, serverHandle);
+            if (client != 0u)
+            {
+                m_memory.write32(client + 0x24u, served ? serverHandle : 0u);
+            }
+            static unsigned s_dbgBind = 0u;
+            if (s_dbgBind < 64u)
+            {
+                ++s_dbgBind;
+                RPC_TRACE(
+                             "[rpc] IOP BindRpc sid=0x%08x client=0x%08x mode=0x%x served=%d server=0x%08x\n",
+                             sid, client, mode, served ? 1 : 0, served ? serverHandle : 0u);
+            }
+            setV0(0u);
+            return true;
+        }
+        case 16: // sceSifCallRpc(client, rpc#, mode, send, ssize, recv, rsize, ef, ep)
+        {
+            const uint32_t client = cpu.gpr[4];
+            const uint32_t rpcNumber = cpu.gpr[5];
+            const uint32_t mode = cpu.gpr[6];
+            const uint32_t sendBuffer = cpu.gpr[7];
+            const uint32_t stackPointer = cpu.gpr[29];
+            const uint32_t sendSize = m_memory.read32(stackPointer + 16u);
+            const uint32_t recvBuffer = m_memory.read32(stackPointer + 20u);
+            const uint32_t recvSize = m_memory.read32(stackPointer + 24u);
+            static unsigned s_dbgCall = 0u;
+            if (s_dbgCall < 64u)
+            {
+                ++s_dbgCall;
+                RPC_TRACE(
+                             "[rpc] IOP CallRpc client=0x%08x rpc=0x%08x mode=0x%x send=0x%08x/%u recv=0x%08x/%u\n",
+                             client, rpcNumber, mode, sendBuffer, sendSize, recvBuffer, recvSize);
+            }
+            const uint32_t serverHandle = client != 0u ? m_memory.read32(client + 0x24u) : 0u;
+            std::vector<uint8_t> payload(sendSize);
+            for (uint32_t i = 0u; i < sendSize; ++i)
+            {
+                payload[i] = m_memory.ram()[IopMemory::physicalAddress(sendBuffer + i) % IopMemory::RamSize];
+            }
+            constexpr uint32_t kRpcNowait = 1u;
+            const auto waiter = std::make_shared<int>(0);
+            const bool queued = serverHandle != 0u &&
+                                m_host.callEeRpc(serverHandle, rpcNumber, payload, recvSize,
+                                                 [this, recvBuffer, waiter](const std::vector<uint8_t> &reply)
+                                                 {
+                                                     for (uint32_t i = 0u; i < reply.size(); ++i)
+                                                     {
+                                                         m_memory.write8(recvBuffer + i, reply[i]);
+                                                     }
+                                                     if (*waiter != 0)
+                                                     {
+                                                         m_kernel.wakeExternal(*waiter);
+                                                     }
+                                                 });
+            if (!queued)
+            {
+                m_host.log(LogLevel::Warning, "[IOP] RPC to an EE server that is not registered");
+            }
+            setV0(queued ? 0u : 0xFFFFFFFFu);
+            if (queued && (mode & kRpcNowait) == 0u)
+            {
+                // A synchronous call returns only after the EE server has run.
+                *waiter = m_kernel.blockCurrentExternal(cpu);
+            }
+            return true;
+        }
+        case 12: // sceSifSendCmd
+        case 13: // isceSifSendCmd
+        {
+            constexpr uint32_t kHeaderSize = 16u;
+            constexpr uint32_t kMaxPacketSize = 112u;
+            const uint32_t commandId = cpu.gpr[4];
+            const uint32_t packetAddress = cpu.gpr[5];
+            const uint32_t packetSize = cpu.gpr[6];
+            const uint32_t extraSource = cpu.gpr[7];
+            const uint32_t stackPointer = cpu.gpr[29];
+            const uint32_t extraDestination = m_memory.read32(stackPointer + 16u);
+            const int32_t signedExtraSize = static_cast<int32_t>(m_memory.read32(stackPointer + 20u));
+
+            if (packetAddress == 0u || packetSize < kHeaderSize || packetSize > kMaxPacketSize ||
+                !m_memory.ownsRamRange(packetAddress, packetSize))
+            {
+                setV0(0u);
+                return true;
+            }
+
+            std::array<uint8_t, kMaxPacketSize> packet{};
+            if (!m_memory.readRam(packetAddress, packet.data(), packetSize))
+            {
+                setV0(0u);
+                return true;
+            }
+
+            uint32_t extraSize = 0u;
+            if (signedExtraSize > 0)
+            {
+                extraSize = static_cast<uint32_t>(signedExtraSize);
+                if (extraSource == 0u || extraDestination == 0u ||
+                    !m_memory.ownsRamRange(extraSource, extraSize) ||
+                    !m_host.writeGuest(extraDestination, m_memory.ram().data() + IopMemory::physicalAddress(extraSource), extraSize))
+                {
+                    setV0(0u);
+                    return true;
+                }
+            }
+
+            const uint32_t sizeWord = packetSize | (extraSize << 8u);
+            std::memcpy(packet.data() + 0u, &sizeWord, sizeof(sizeWord));
+            std::memcpy(packet.data() + 4u, &extraDestination, sizeof(extraDestination));
+            std::memcpy(packet.data() + 8u, &commandId, sizeof(commandId));
+
+            if (!m_host.sendSifCommand(commandId, packet.data(), packetSize))
+            {
+                // A command without an EE handler is still a completed DMA on  real hardware. Only malformed packets fail above.
+            }
+
+            const uint32_t dmaId = m_nextDmaId++;
+            if (m_nextDmaId == 0u || m_nextDmaId > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
+                m_nextDmaId = 1u;
+            setV0(dmaId);
+            return true;
+        }
+        case 17: // sceSifRegisterRpc
+        {
+            RpcServer server;
+            server.serverData = cpu.gpr[4];
+            server.sid = cpu.gpr[5];
+            server.function = cpu.gpr[6];
+            server.gp = cpu.gpr[28];
+            server.buffer = cpu.gpr[7];
+            const uint32_t stackPointer = cpu.gpr[29];
+            server.callback = m_memory.read32(stackPointer + 16u);
+            server.callbackBuffer = m_memory.read32(stackPointer + 20u);
+            server.queue = m_memory.read32(stackPointer + 24u);
+            server.priority = m_kernel.currentPriority();
+            m_servers[server.sid] = server;
+            RPC_TRACE( "[rpc] IOP RegisterRpc sid=0x%08x func=0x%08x serverData=0x%08x\n",
+                         server.sid, server.function, server.serverData);
+            if (server.serverData != 0u)
+            {
+                // t_SifRpcServerData: sid 0x00, func 0x04, buf 0x08.
+                m_memory.write32(server.serverData + 0x00u, server.sid);
+                m_memory.write32(server.serverData + 0x04u, server.function);
+                m_memory.write32(server.serverData + 0x08u, server.buffer);
+            }
+            setV0(server.serverData);
+            return true;
+        }
+        case 18:
+            setV0(0);
+            return true;
+        case 19: // SetRpcQueue
+            setV0(cpu.gpr[4]);
+            return true;
+        case 20:
+        case 21:
+            setV0(0);
+            return true;
+        case 22: // RpcLoop
+            m_kernel.sleepCurrent(cpu);
+            setV0(0);
+            return true;
+        case 23: // sceSifGetOtherData(receiveData, eeSource, iopDestination, size, mode)
+        {
+            // Servers pull large payloads (e.g. memory card writes) straight from EE memory.
+            const uint32_t source = cpu.gpr[5];
+            const uint32_t destination = cpu.gpr[6];
+            const int32_t size = static_cast<int32_t>(cpu.gpr[7]);
+            if (size > 0)
+            {
+                std::vector<uint8_t> payload(static_cast<size_t>(size));
+                if (!m_host.readGuest(source, payload.data(), payload.size()) ||
+                    !m_memory.writeRam(destination, payload.data(), payload.size()))
+                {
+                    setV0(static_cast<uint32_t>(-1));
+                    return true;
+                }
+            }
+            setV0(0);
+            return true;
+        }
+        case 24: // RemoveRpc
+        {
+            const uint32_t serverData = cpu.gpr[4];
+            for (auto server = m_servers.begin(); server != m_servers.end(); ++server)
+            {
+                if (server->second.serverData == serverData)
+                {
+                    m_servers.erase(server);
+                    break;
+                }
+            }
+            setV0(0);
+            return true;
+        }
+        case 25:
+        case 26:
+        case 27:
+        case 28:
+        case 29:
+            setV0(0);
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    RpcResult IopRpcBridge::handleRpc(const RpcRequest &request, IopGuestExecutor &executor)
+    {
+        static unsigned s_dbgRpcCalls = 0u;
+        if (request.sid == 0x1000u ? request.function != 0x407u : s_dbgRpcCalls < 96u)
+        {
+            ++s_dbgRpcCalls;
+            RPC_TRACE( "[rpc] IOP handleRpc sid=0x%08x fn=0x%08x send=%u recv=%u serverData=0x%08x\n",
+                         request.sid, request.function, request.send.size, request.receive.size,
+                         m_servers.count(request.sid) ? m_servers[request.sid].serverData : 0u);
+        }
+        RpcResult result{};
+        {
+            static unsigned s_dbgPayloads = 0u;
+            if (s_dbgPayloads < 12u && request.send.address != 0u && request.send.size > 16u)
+            {
+                ++s_dbgPayloads;
+                std::array<uint8_t, 32> payload{};
+                const size_t dumpSize = std::min<size_t>(payload.size(), request.send.size);
+                if (m_host.readGuest(request.send.address, payload.data(), dumpSize))
+                {
+                    char text[96] = {};
+                    size_t used = 0;
+                    for (size_t i = 0; i < dumpSize; ++i)
+                        used += static_cast<size_t>(std::snprintf(text + used, sizeof(text) - used, "%02x", payload[i]));
+                    RPC_TRACE( "[rpc] IOP handleRpc sid=0x%08x fn=0x%08x payload=%s\n",
+                                 request.sid, request.function, text);
+                }
+            }
+        }
+        const auto serverIt = m_servers.find(request.sid);
+        if (serverIt == m_servers.end() || serverIt->second.function == 0u)
+        {
+            RPC_TRACE( "[rpc] IOP handleRpc sid=0x%08x NOT SERVED (servers=%zu)\n",
+                         request.sid, m_servers.size());
+            return result;
+        }
+
+        RpcServer &server = serverIt->second;
+        if (request.send.size != 0u && server.buffer != 0u)
+        {
+            const uint32_t copySize = std::min<uint32_t>(request.send.size, IopMemory::RamSize - std::min(server.buffer, IopMemory::RamSize));
+            if (copySize != 0u)
+            {
+                std::vector<uint8_t> payload(copySize);
+                if (m_host.readGuest(request.send.address, payload.data(), payload.size()))
+                    (void)m_memory.writeRam(server.buffer, payload.data(), payload.size());
+            }
+        }
+
+        uint32_t returnPointer = executor.executeGuestFunction(server.function,
+                                                               request.function,
+                                                               server.buffer,
+                                                               request.send.size,
+                                                               0u,
+                                                               server.gp);
+        if (returnPointer == 0u)
+            returnPointer = server.buffer;
+        if (request.receive.address != 0u && request.receive.size != 0u && returnPointer != 0u)
+        {
+            const uint32_t physical = IopMemory::physicalAddress(returnPointer);
+            if (physical < IopMemory::RamSize)
+            {
+                const uint32_t copySize = std::min<uint32_t>(request.receive.size, IopMemory::RamSize - physical);
+                (void)m_host.writeGuest(request.receive.address, m_memory.ram().data() + physical, copySize);
+                if (copySize < request.receive.size)
+                    (void)m_host.zeroGuest(request.receive.address + copySize, request.receive.size - copySize);
+            }
+        }
+
+        result.handled = true;
+        result.resultAddress = request.receive.address;
+        result.serverDispatchPolicy = ServerDispatchPolicy::Suppress;
+        result.signalNowaitCompletion = true;
+        result.signalCompletion = true;
+        if (s_dbgRpcCalls <= 96u)
+        {
+            char reply[64] = {};
+            size_t used = 0;
+            const uint32_t replyPhysical = IopMemory::physicalAddress(returnPointer);
+            if (returnPointer != 0u && replyPhysical < IopMemory::RamSize)
+            {
+                const uint32_t dumpSize = std::min<uint32_t>(request.receive.size, 16u);
+                for (uint32_t i = 0; i < dumpSize && replyPhysical + i < IopMemory::RamSize; ++i)
+                    used += static_cast<size_t>(std::snprintf(reply + used, sizeof(reply) - used, "%02x", m_memory.ram()[replyPhysical + i]));
+            }
+            RPC_TRACE( "[rpc] IOP handleRpc sid=0x%08x fn=0x%08x done ret=0x%08x reply=%s\n",
+                         request.sid, request.function, returnPointer, reply);
+        }
+        return result;
+    }
+
+    void IopRpcBridge::onSifTransfer(const SifTransfer &transfer)
+    {
+        // The EE SIF transport owns the actual directional memory movement.
+        // Services still receive both phases through IopSubsystem, but mirroring
+        // IOP bytes through an equal-numbered EE address would alias two distinct
+        // PS2 address spaces and can overwrite live game data.
+        (void)transfer;
+    }
+
+    void IopRpcBridge::removeServersInRange(uint32_t base, uint32_t size)
+    {
+        for (auto server = m_servers.begin(); server != m_servers.end();)
+        {
+            const uint32_t function = IopMemory::physicalAddress(server->second.function);
+            if (function >= base && function < base + size)
+                server = m_servers.erase(server);
+            else
+                ++server;
+        }
+    }
+
+    int IopRpcBridge::serverPriority(uint32_t sid) const noexcept
+    {
+        const auto server = m_servers.find(sid);
+        return server != m_servers.end() ? server->second.priority : -1;
+    }
+
+    bool IopRpcBridge::hasServer(uint32_t sid) const noexcept
+    {
+        const auto server = m_servers.find(sid);
+        return server != m_servers.end() && server->second.function != 0u;
+    }
+}

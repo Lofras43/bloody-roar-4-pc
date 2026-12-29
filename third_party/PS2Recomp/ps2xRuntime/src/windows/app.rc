@@ -1,0 +1,29 @@
+#include <winver.h>
+
+GLFW_ICON ICON "icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "0C0A04B0"
+        BEGIN
+            VALUE "CompanyName", "L53"
+            VALUE "FileDescription", "Bloody Roar 4 - Port nativo por L53"
+            VALUE "FileVersion", "1.0"
+            VALUE "InternalName", "BloodyRoar4"
+            VALUE "LegalCopyright", "Port de fans por L53, no oficial. Basado en PS2Recomp (GPL-3.0)"
+            VALUE "OriginalFilename", "BloodyRoar4.exe"
+            VALUE "ProductName", "Bloody Roar 4 - Port nativo para PC"
+            VALUE "ProductVersion", "1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0C0A, 1200
+    END
+END

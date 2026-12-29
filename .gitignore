@@ -1,0 +1,48 @@
+# ===== Nada del juego ni de nadie. Nothing of the game, nothing of anybody. =====
+
+# El disco y lo que sale de el / the disc and what comes out of it
+/disc/
+/game/
+/game_src/
+/generated*/
+/ghidra/
+
+*.iso
+*.chd
+*.cue
+*.elf
+*.irx
+SLUS_*
+/third_party/PS2Recomp/ps2xRuntime/src/runner/*
+/third_party/PS2Recomp/ps2xRuntime/include/ps2_recompiled_*.h
+# Repeticiones de graficos, volcados / graphics streams, dumps
+*.gs
+*.hd
+
+# De cada jugador: partidas, perfil, registros, direcciones / personal
+/mc0/
+/mc1/
+/perfil/
+/en_linea/
+/repeticiones/
+/texturas_hd/
+/logs/
+ajustes.ini
+imgui.ini
+*.log
+*.br4r
+
+# Lo que se compila / build output
+/build/
+/dist/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.zip
+*.rar
+__pycache__/
+.vs/
+.vscode/
+.idea/

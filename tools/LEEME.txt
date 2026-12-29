@@ -1,0 +1,27 @@
+BLOODY ROAR 4 PARA PC - creado por L53
+
+1. Descomprime la carpeta entera donde quieras (no la abras dentro del .zip).
+2. Abre BloodyRoar4.exe. Si Windows avisa de "editor desconocido": Más información > Ejecutar de todas formas.
+3. En "Instalar", elige la imagen .iso de tu propio disco (Estados Unidos, SLUS-20795).
+4. Espera. Tu PC prepara el juego una sola vez y tarda unos minutos. Al terminar, pulsa Jugar.
+
+Necesitas Windows 10 u 11 de 64 bits, un procesador con AVX2 y unos 3 GB libres.
+Aquí no viene nada del juego. Tampoco lo repartas tú: la carpeta "game" que se crea sale de tu disco y es solo tuya.
+Para pasarle el port a alguien, pásale el .zip original.
+
+En línea: todos necesitan la misma versión.
+
+----------------------------------------------------------------------
+
+BLOODY ROAR 4 FOR PC - created by L53
+
+1. Extract the whole folder anywhere (do not open it inside the .zip).
+2. Open BloodyRoar4.exe. If Windows warns about an unknown publisher: More info > Run anyway.
+3. In "Install", choose the .iso image of your own disc (United States, SLUS-20795).
+4. Wait. Your PC prepares the game only once and it takes a few minutes. Then press Play.
+
+You need 64-bit Windows 10 or 11, a processor with AVX2 and about 3 GB free.
+Nothing of the game comes with this. Do not share it either: the "game" folder that appears comes from your disc and is
+yours alone. To give the port to somebody, give them the original .zip.
+
+Online: everybody needs the same version.
